@@ -899,3 +899,271 @@ fn max_payload_len(remote: IpAddress) -> usize {
     };
     protocol_limit.min(UDP_TX_BUF_LEN)
 }
+
+// ---------------------------------------------------------------------------
+// SO_RCVBUF regression tests (host-test only)
+// ---------------------------------------------------------------------------
+//
+// Same segment layout, printing style and checks as the Linux baseline
+// (`linux_udp_baseline.c`), so the two result tables line up line by line.
+// Segment mapping to the acceptance table:
+//   seg1 -> two tiers read back independently
+//   seg2 -> one batch of numbered datagrams, read only after sending finishes
+//   seg3 -> queue is over the small tier when shrinking 128 KiB -> 8 KiB
+//   seg4 -> request above/below the clamp bounds
+//
+// Accounting convention under test (matches Linux):
+//   clamped  = min(req, UDP_RCVBUF_MAX)
+//   readback = max(2 * clamped, UDP_RCVBUF_MIN)   // getsockopt
+//   ring     = clamped                            // payload bytes actually queued
+#[cfg(all(test, feature = "host-test"))]
+mod rcvbuf_tests {
+    use std::{println, sync::Mutex as StdMutex};
+
+    use super::*;
+
+    const KIB: usize = 1024;
+    const PKT_SIZE: usize = 1024;
+    /// 100 datagrams of 1 KiB = 100 KiB, over the old fixed 64 KiB queue.
+    const BATCH: usize = 100;
+
+    /// SERVICE/NET_CONTROL/SOCKET_SET are process-wide singletons: keep the
+    /// segments serial even when the harness runs tests in parallel.
+    static SEGMENT_LOCK: StdMutex<()> = StdMutex::new(());
+
+    fn enter() -> std::sync::MutexGuard<'static, ()> {
+        let guard = SEGMENT_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        crate::init_host_loopback_for_test();
+        guard
+    }
+
+    fn bind_loopback_udp() -> (UdpSocket, SocketAddrEx) {
+        let sock = UdpSocket::new();
+        sock.bind(SocketAddrEx::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )))
+        .unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    fn get_rcvbuf(sock: &UdpSocket) -> usize {
+        let mut got = 0usize;
+        sock.get_option(GetSocketOption::ReceiveBuffer(&mut got))
+            .unwrap();
+        got
+    }
+
+    fn set_rcvbuf(sock: &UdpSocket, req: usize) -> usize {
+        sock.set_option(SetSocketOption::ReceiveBuffer(&req))
+            .unwrap();
+        get_rcvbuf(sock)
+    }
+
+    /// Sends `count` numbered 1 KiB datagrams. Each send is followed by a poll
+    /// pass: the host test plays the protocol executor, so without it the TX
+    /// ring would fill and `try_send` would report WouldBlock.
+    fn send_batch(sender: &UdpSocket, dst: &SocketAddrEx, count: usize) -> usize {
+        let mut sent = 0;
+        for seq in 0..count {
+            let mut pkt = [(seq & 0xFF) as u8; PKT_SIZE];
+            pkt[..4].copy_from_slice(&(seq as u32).to_be_bytes());
+            let mut opts = SendOptions {
+                to: Some(dst.clone()),
+                ..Default::default()
+            };
+            let mut queued = false;
+            for _ in 0..4 {
+                match sender.try_send(&pkt[..], &mut opts) {
+                    Ok(_) => {
+                        queued = true;
+                        break;
+                    }
+                    Err(NetError::WouldBlock) => crate::poll_host_loopback_for_test(),
+                    Err(err) => panic!("send seq {seq} failed: {err:?}"),
+                }
+            }
+            assert!(queued, "send seq {seq} still blocked after draining TX");
+            crate::poll_host_loopback_for_test();
+            sent += 1;
+        }
+        sent
+    }
+
+    struct Drained {
+        pkts: usize,
+        bytes: usize,
+        first: Option<u32>,
+        last: Option<u32>,
+        ordered: bool,
+        content_ok: bool,
+    }
+
+    fn drain_and_print(sock: &UdpSocket, tag: &str) -> Drained {
+        let mut buf = [0u8; PKT_SIZE];
+        let mut d = Drained {
+            pkts: 0,
+            bytes: 0,
+            first: None,
+            last: None,
+            ordered: true,
+            content_ok: true,
+        };
+        loop {
+            let mut opts = RecvOptions::default();
+            match sock.try_recv(&mut buf[..], &mut opts) {
+                Ok(n) => {
+                    let seq = u32::from_be_bytes(buf[..4].try_into().unwrap());
+                    if d.first.is_none() {
+                        d.first = Some(seq);
+                    }
+                    if let Some(prev) = d.last
+                        && seq <= prev
+                    {
+                        d.ordered = false;
+                    }
+                    d.last = Some(seq);
+                    if n != PKT_SIZE || buf[4..n].iter().any(|&b| b != (seq & 0xFF) as u8) {
+                        d.content_ok = false;
+                    }
+                    d.pkts += 1;
+                    d.bytes += n;
+                }
+                Err(NetError::WouldBlock) => break,
+                Err(err) => panic!("{tag}: recv failed: {err:?}"),
+            }
+        }
+        println!(
+            "  {tag}: 实收 {:3} 包 ({:6} B) | 序号 {:?}..{:?} | 递增 {} | 原内容 {}",
+            d.pkts,
+            d.bytes,
+            d.first,
+            d.last,
+            if d.ordered { "YES" } else { "NO" },
+            if d.content_ok { "YES" } else { "NO" },
+        );
+        d
+    }
+
+    #[test]
+    fn seg1_two_tiers_read_back_and_stay_independent() {
+        let _serial = enter();
+        println!("\n=== 段1 两档读回 + 每套接字独立 ===");
+
+        let (a, _) = bind_loopback_udp();
+        let (b, _) = bind_loopback_udp();
+
+        let got_a = set_rcvbuf(&a, 8 * KIB);
+        let got_b = set_rcvbuf(&b, 128 * KIB);
+        println!("  A 申请 {:6} B -> 读回 {:6} B (×{:.2})", 8 * KIB, got_a, got_a as f64 / (8 * KIB) as f64);
+        println!("  B 申请 {:6} B -> 读回 {:6} B (×{:.2})", 128 * KIB, got_b, got_b as f64 / (128 * KIB) as f64);
+        let reread_a = get_rcvbuf(&a);
+        println!("  设完 B 之后复读 A = {reread_a} B");
+        let touched = set_rcvbuf(&a, 64 * KIB);
+        println!("  改动 A(申请 {:5} B) -> 读回 {:6} B", 64 * KIB, touched);
+        let reread_b = get_rcvbuf(&b);
+        println!("  改动 A 之后复读 B = {reread_b} B");
+        let restored = set_rcvbuf(&a, 8 * KIB);
+        println!("  复原 A 申请 {:5} B -> 读回 {:6} B", 8 * KIB, restored);
+
+        assert_eq!(got_a, 16 * KIB, "8 KiB 请求应读回 16384");
+        assert_eq!(got_b, 256 * KIB, "128 KiB 请求应读回 262144");
+        assert_eq!(reread_a, 16 * KIB, "设置 B 不能影响 A");
+        assert_eq!(touched, 128 * KIB, "64 KiB 请求应读回 131072");
+        assert_eq!(reread_b, 256 * KIB, "改动 A 不能影响 B");
+        assert_eq!(restored, 16 * KIB, "A 复原后应读回 16384");
+    }
+
+    #[test]
+    fn seg2_batch_is_read_after_sending_finishes() {
+        let _serial = enter();
+        println!("\n=== 段2 同一批报文，两个接收端都在发送结束后才读 ===");
+
+        let (a, addr_a) = bind_loopback_udp();
+        let (b, addr_b) = bind_loopback_udp();
+        let (sender, _) = bind_loopback_udp();
+
+        let got_a = set_rcvbuf(&a, 8 * KIB);
+        let got_b = set_rcvbuf(&b, 128 * KIB);
+        println!("  A 申请 {:6} B -> 读回 {:6} B | B 申请 {:6} B -> 读回 {:6} B",
+            8 * KIB, got_a, 128 * KIB, got_b);
+
+        let sent_a = send_batch(&sender, &addr_a, BATCH);
+        let sent_b = send_batch(&sender, &addr_b, BATCH);
+        println!("  发往 A: {sent_a} 条 | 发往 B: {sent_b} 条");
+
+        let da = drain_and_print(&a, "A(8 KiB 档)  ");
+        let db = drain_and_print(&b, "B(128 KiB 档)");
+
+        assert_eq!(sent_a, BATCH);
+        assert_eq!(sent_b, BATCH);
+        assert!(da.ordered && da.content_ok, "A: 报文必须原序原内容");
+        assert!(db.ordered && db.content_ok, "B: 报文必须原序原内容");
+        assert!(
+            db.bytes > 64 * KIB,
+            "128 KiB 档一次排队的净荷必须超过 64 KiB，实际 {} B",
+            db.bytes
+        );
+        assert!(
+            db.pkts > da.pkts,
+            "大档应容纳更多报文：A={} B={}",
+            da.pkts,
+            db.pkts
+        );
+        assert_eq!(da.pkts, 8, "8 KiB 档（ring 8192）应排下 8 条 1 KiB 报文");
+        assert_eq!(db.pkts, BATCH, "128 KiB 档应排下全部报文");
+    }
+
+    #[test]
+    fn seg3_shrink_keeps_queued_datagrams_and_new_limit_applies() {
+        let _serial = enter();
+        println!("\n=== 段3 大档灌满后 128 KiB -> 8 KiB 缩容 ===");
+
+        let (c, addr_c) = bind_loopback_udp();
+        let (sender, _) = bind_loopback_udp();
+
+        let big = set_rcvbuf(&c, 128 * KIB);
+        println!("  C 申请 {:6} B -> 读回 {:6} B", 128 * KIB, big);
+
+        let sent1 = send_batch(&sender, &addr_c, BATCH);
+        println!("  灌入 C: {sent1} 条（读之前）");
+
+        let small = set_rcvbuf(&c, 8 * KIB);
+        println!("  缩容后读回 = {small} B");
+        let old = drain_and_print(&c, "缩容后读老报文");
+
+        let sent2 = send_batch(&sender, &addr_c, BATCH);
+        println!("  读空后重发: {sent2} 条");
+        let new = drain_and_print(&c, "重发后       ");
+
+        assert_eq!(big, 256 * KIB);
+        assert_eq!(small, 16 * KIB, "缩容后读回应为 16384");
+        assert_eq!(sent1, BATCH);
+        assert_eq!(sent2, BATCH);
+        assert_eq!(old.pkts, BATCH, "缩容不能丢弃已排队的报文");
+        assert!(old.ordered && old.content_ok, "老报文必须原序原内容读出");
+        assert_eq!(new.pkts, 8, "读空后重发，小档容量必须生效");
+        assert!(new.ordered && new.content_ok, "重发报文必须原序原内容读完");
+    }
+
+    #[test]
+    fn seg4_request_is_clamped_by_cap_and_floor() {
+        let _serial = enter();
+        println!("\n=== 段4 请求值撞上限 / 撞下限 ===");
+
+        let (s, _) = bind_loopback_udp();
+        let capped = set_rcvbuf(&s, 1024 * KIB);
+        let floored = set_rcvbuf(&s, 1);
+        println!(
+            "  申请 {:7} B -> 读回 {:7} B (2 × rmem_max) | 申请 {:7} B -> 读回 {:7} B (下限)",
+            1024 * KIB,
+            capped,
+            1,
+            floored
+        );
+
+        assert_eq!(capped, 2 * 212_992, "1 MiB 请求应被截断到 2 × 212992");
+        assert_eq!(floored, 2_304, "1 B 请求应被抬到下限 2304");
+    }
+}

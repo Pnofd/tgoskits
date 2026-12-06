@@ -1232,3 +1232,54 @@ mod readiness_version_tests {
         assert!(receive_starts_next_edge(1, 0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Host-test harness for socket-level regression tests
+// ---------------------------------------------------------------------------
+//
+// Unit tests run in a plain std process: no ArceOS scheduler, no protocol
+// executor thread, no NIC. The two helpers below give tests the minimum
+// environment needed to drive the *public* socket path (bind / try_send /
+// try_recv) over the in-memory loopback, so a test can reproduce a syscall
+// visible behaviour without faking sockets behind the facade.
+//
+// Model:
+//   * `init_host_loopback_for_test` installs the same globals `init_network`
+//     installs (SERVICE, NET_CONTROL) with only the loopback interface. It
+//     mirrors init_network's construction and is idempotent per process.
+//   * `poll_host_loopback_for_test` replaces the protocol executor: the test
+//     thread polls the smoltcp interface itself until it is idle. Packets sent
+//     to 127.0.0.1 are routed by `Router::dispatch` (loopback fast path) into
+//     the router RX queue at the end of a pass, and only reach the receiving
+//     socket on a later pass, so two consecutive idle passes are required.
+
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) fn init_host_loopback_for_test() {
+    if SERVICE.get().is_some() {
+        return;
+    }
+
+    let routes: SharedRouteTable = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
+    let mut router = Router::new(routes.clone());
+    let mut interfaces = Vec::new();
+    let lo_ip = register_loopback(&mut router, &mut interfaces);
+    let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
+    let mut service = Service::new(router, control.clone());
+    service.iface.update_ip_addrs(|ip_addrs| {
+        ip_addrs.push(lo_ip.into()).unwrap();
+    });
+    NET_CONTROL.call_once(|| control);
+    SERVICE.call_once(|| Mutex::new(service));
+}
+
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) fn poll_host_loopback_for_test() {
+    let mut idle_passes = 0;
+    for _ in 0..64 {
+        let more = get_service().poll(&mut SOCKET_SET.inner.lock());
+        idle_passes = if more { 0 } else { idle_passes + 1 };
+        if idle_passes >= 2 {
+            return;
+        }
+    }
+}
