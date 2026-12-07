@@ -1,0 +1,40 @@
+# 生成命令: cargo test --locked -p ax-net --features host-test --lib rcvbuf_tests -- --nocapture --test-threads=1
+# 仓库: tgoskits @ ee5248cdf (baseline) + step3 测试 + step5 修复
+# 对比基准: linux_udp_baseline_result.txt
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running unittests src/lib.rs (target/debug/build/ax-net/b6e56fc6dbdd58ef/out/ax_net-b6e56fc6dbdd58ef)
+
+running 4 tests
+test udp::rcvbuf_tests::seg1_two_tiers_read_back_and_stay_independent ... 
+=== 段1 两档读回 + 每套接字独立 ===
+  A 申请   8192 B -> 读回  16384 B (×2.00)
+  B 申请 131072 B -> 读回 262144 B (×2.00)
+  设完 B 之后复读 A = 16384 B
+  改动 A(申请 65536 B) -> 读回 131072 B
+  改动 A 之后复读 B = 262144 B
+  复原 A 申请  8192 B -> 读回  16384 B
+ok
+test udp::rcvbuf_tests::seg2_batch_is_read_after_sending_finishes ... 
+=== 段2 同一批报文，两个接收端都在发送结束后才读 ===
+  A 申请   8192 B -> 读回  16384 B | B 申请 131072 B -> 读回 262144 B
+  发往 A: 100 条 | 发往 B: 100 条
+  A(8 KiB 档)  : 实收   8 包 (  8192 B) | 序号 Some(0)..Some(7) | 递增 YES | 原内容 YES
+  B(128 KiB 档): 实收 100 包 (102400 B) | 序号 Some(0)..Some(99) | 递增 YES | 原内容 YES
+ok
+test udp::rcvbuf_tests::seg3_shrink_keeps_queued_datagrams_and_new_limit_applies ... 
+=== 段3 大档灌满后 128 KiB -> 8 KiB 缩容 ===
+  C 申请 131072 B -> 读回 262144 B
+  灌入 C: 100 条（读之前）
+  缩容后读回 = 16384 B
+  缩容后读老报文: 实收 100 包 (102400 B) | 序号 Some(0)..Some(99) | 递增 YES | 原内容 YES
+  读空后重发: 100 条
+  重发后       : 实收   8 包 (  8192 B) | 序号 Some(0)..Some(7) | 递增 YES | 原内容 YES
+ok
+test udp::rcvbuf_tests::seg4_request_is_clamped_by_cap_and_floor ... 
+=== 段4 请求值撞上限 / 撞下限 ===
+  申请 1048576 B -> 读回  425984 B (2 × rmem_max) | 申请       1 B -> 读回    2304 B (下限)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 169 filtered out; finished in 0.06s
+

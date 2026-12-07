@@ -1,0 +1,699 @@
+diff --git a/net/ax-net/src/consts.rs b/net/ax-net/src/consts.rs
+index 9bb3451cc..6142ff5b7 100644
+--- a/net/ax-net/src/consts.rs
++++ b/net/ax-net/src/consts.rs
+@@ -22,9 +22,18 @@ pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
+ pub const RAW_RX_BUF_LEN: usize = 64 * 1024;
+ pub const RAW_TX_BUF_LEN: usize = 64 * 1024;
+ pub const LISTEN_QUEUE_SIZE: usize = 512;
+-
+ pub const SOCKET_BUFFER_SIZE: usize = 64;
+ 
++/// Upper bound of `SO_RCVBUF`, matching Linux's default `net.core.rmem_max`.
++pub const UDP_RCVBUF_MAX: usize = 212_992;
++
++/// Lower bound of the UDP receive ring, in payload bytes.
++///
++/// `SO_RCVBUF` is reported as twice the ring capacity, so a ring of 1152 is what
++/// makes the smallest request read back as Linux's 2304 floor
++/// (`SOCK_MIN_RCVBUF = 2048 + sizeof(struct sk_buff)`).
++pub const UDP_RCVBUF_MIN_RING: usize = 1_152;
++
+ /// Number of outbound packets that can be queued while waiting for ARP
+ /// resolution of the next hop.
+ ///
+diff --git a/net/ax-net/src/lib.rs b/net/ax-net/src/lib.rs
+index 5f81f9d4c..bb83992aa 100644
+--- a/net/ax-net/src/lib.rs
++++ b/net/ax-net/src/lib.rs
+@@ -1232,3 +1232,54 @@ mod readiness_version_tests {
+         assert!(receive_starts_next_edge(1, 0));
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Host-test harness for socket-level regression tests
++// ---------------------------------------------------------------------------
++//
++// Unit tests run in a plain std process: no ArceOS scheduler, no protocol
++// executor thread, no NIC. The two helpers below give tests the minimum
++// environment needed to drive the *public* socket path (bind / try_send /
++// try_recv) over the in-memory loopback, so a test can reproduce a syscall
++// visible behaviour without faking sockets behind the facade.
++//
++// Model:
++//   * `init_host_loopback_for_test` installs the same globals `init_network`
++//     installs (SERVICE, NET_CONTROL) with only the loopback interface. It
++//     mirrors init_network's construction and is idempotent per process.
++//   * `poll_host_loopback_for_test` replaces the protocol executor: the test
++//     thread polls the smoltcp interface itself until it is idle. Packets sent
++//     to 127.0.0.1 are routed by `Router::dispatch` (loopback fast path) into
++//     the router RX queue at the end of a pass, and only reach the receiving
++//     socket on a later pass, so two consecutive idle passes are required.
++
++#[cfg(all(test, feature = "host-test"))]
++pub(crate) fn init_host_loopback_for_test() {
++    if SERVICE.get().is_some() {
++        return;
++    }
++
++    let routes: SharedRouteTable = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
++    let mut router = Router::new(routes.clone());
++    let mut interfaces = Vec::new();
++    let lo_ip = register_loopback(&mut router, &mut interfaces);
++    let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
++    let mut service = Service::new(router, control.clone());
++    service.iface.update_ip_addrs(|ip_addrs| {
++        ip_addrs.push(lo_ip.into()).unwrap();
++    });
++    NET_CONTROL.call_once(|| control);
++    SERVICE.call_once(|| Mutex::new(service));
++}
++
++#[cfg(all(test, feature = "host-test"))]
++pub(crate) fn poll_host_loopback_for_test() {
++    let mut idle_passes = 0;
++    for _ in 0..64 {
++        let more = get_service().poll(&mut SOCKET_SET.inner.lock());
++        idle_passes = if more { 0 } else { idle_passes + 1 };
++        if idle_passes >= 2 {
++            return;
++        }
++    }
++}
+diff --git a/net/ax-net/src/udp.rs b/net/ax-net/src/udp.rs
+index 3aeac9a09..9979f8086 100644
+--- a/net/ax-net/src/udp.rs
++++ b/net/ax-net/src/udp.rs
+@@ -24,7 +24,7 @@
+ //! UDP send/recv operations request the unique protocol executor after socket
+ //! state changes. They do not run the interface poll loop directly.
+ 
+-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
++use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+ use core::{
+     net::{IpAddr, Ipv4Addr, SocketAddr},
+     sync::atomic::{AtomicU8, Ordering},
+@@ -48,7 +48,7 @@ use crate::{
+     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
+     addr::allocate_ephemeral_port,
+     config::{DeviceBinding, InterfaceId},
+-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
++    consts::{UDP_RCVBUF_MAX, UDP_RCVBUF_MIN_RING, UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+     flush_egress,
+     general::GeneralOptions,
+     get_control, interface_by_id,
+@@ -81,6 +81,13 @@ struct Ipv4MulticastState {
+     memberships: Vec<(Ipv4Addr, InterfaceId)>,
+ }
+ 
++/// How the source of the next datagram is reported or filtered.
++enum ExpectedRemote {
++    Any,
++    AnyDiscard,
++    Expecting(IpEndpoint),
++}
++
+ /// A UDP socket that provides POSIX-like APIs.
+ pub struct UdpSocket {
+     /// Handle into the global smoltcp socket set.
+@@ -113,6 +120,11 @@ pub struct UdpSocket {
+     /// Membership changes precede service/socket-set locks; the poller never
+     /// takes this lock. Each entry owns one shared interface membership.
+     multicast: Mutex<Ipv4MulticastState>,
++    /// Datagrams carried over from the previous receive ring when `SO_RCVBUF`
++    /// shrinks. smoltcp cannot enqueue into its receive ring again, so these are
++    /// served directly and are always older than anything the ring holds.
++    /// Only accessed while holding the socket-set lock.
++    pending_datagrams: Mutex<VecDeque<(Vec<u8>, UdpMetadata)>>,
+ }
+ 
+ impl UdpSocket {
+@@ -134,6 +146,7 @@ impl UdpSocket {
+             tos_keys: RawSpinLock::new(Vec::new()),
+             cork: Mutex::new(None),
+             multicast: Mutex::new(Ipv4MulticastState::default()),
++            pending_datagrams: Mutex::new(VecDeque::new()),
+         }
+     }
+ 
+@@ -158,6 +171,142 @@ impl UdpSocket {
+         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+     }
+ 
++    /// Delivers one already-dequeued datagram: reports or filters its source,
++    /// copies the payload into `dst` and fills the ancillary data in `options`.
++    ///
++    /// Must not touch the socket set: the receive paths that call it already
++    /// hold its lock.
++    fn deliver_datagram(
++        &self,
++        src: &[u8],
++        meta: &UdpMetadata,
++        dst: &mut impl Write,
++        options: &mut RecvOptions,
++        expected_remote: &mut ExpectedRemote,
++    ) -> NetResult<usize> {
++        match expected_remote {
++            ExpectedRemote::Any => {
++                if let Some(remote_addr) = options.from.as_deref_mut() {
++                    *remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
++                }
++            }
++            ExpectedRemote::AnyDiscard => {
++                // recv() with no addr buffer and no peer — accept from any
++            }
++            ExpectedRemote::Expecting(expected) => {
++                if (!expected.addr.is_unspecified() && expected.addr != meta.endpoint.addr)
++                    || (expected.port != 0 && expected.port != meta.endpoint.port)
++                {
++                    return Err(NetError::WouldBlock);
++                }
++            }
++        }
++        if let Some(no_source) = options.no_source.as_deref_mut() {
++            *no_source = false;
++        }
++
++        let read = dst.write(src)?;
++        if read < src.len() {
++            warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
++            if let Some(ref mut truncated) = options.truncated {
++                **truncated = true;
++            }
++        }
++
++        if let Some(cmsg) = options.cmsg.as_deref_mut()
++            && let Some(traffic_class) = received_traffic_class(meta.meta)
++        {
++            match traffic_class {
++                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_traffic_class() => {
++                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
++                }
++                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
++                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
++                }
++                ReceivedTrafficClass::Ipv6(tclass) if self.general.recv_traffic_class() => {
++                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
++                }
++                _ => {}
++            }
++        }
++
++        Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
++            src.len()
++        } else {
++            read
++        })
++    }
++
++    /// Applies `SO_RCVBUF` to this socket.
++    ///
++    /// The smoltcp receive ring is the payload budget, so changing the option
++    /// means replacing the smoltcp socket: a `PacketBuffer` can neither be
++    /// resized nor taken out. Datagrams still queued in the old ring move to
++    /// `pending_datagrams` first, because smoltcp has no way to enqueue into its
++    /// receive ring again and dropping them would break the contract that queued
++    /// data survives a shrink.
++    fn set_receive_buffer(&self, requested: usize) -> NetResult<()> {
++        let ring = requested.clamp(UDP_RCVBUF_MIN_RING, UDP_RCVBUF_MAX);
++
++        // Fast path: the ring already has the requested capacity.
++        {
++            let mut sockets = SOCKET_SET.inner.lock();
++            let socket = sockets.get_mut::<smol::Socket>(self.handle);
++            if socket.payload_recv_capacity() == ring {
++                return Ok(());
++            }
++        }
++
++        // The transmit buffer lives inside the old socket and cannot be taken
++        // out, so drain egress before the socket is replaced. This locks the
++        // socket set internally and must run without that lock held.
++        flush_egress();
++
++        // One socket-set critical section: reading the carried-over state,
++        // draining the old ring and installing the replacement must not be
++        // interleaved with a protocol poll.
++        let mut sockets = SOCKET_SET.inner.lock();
++        let socket = sockets.get_mut::<smol::Socket>(self.handle);
++        if socket.payload_recv_capacity() == ring {
++            return Ok(());
++        }
++
++        let endpoint = socket.endpoint();
++        let hop_limit = socket.hop_limit();
++        let multicast_hop_limit = socket.multicast_hop_limit();
++        let multicast_loop = socket.multicast_loop();
++
++        // Keep queued datagrams readable in order, with their source metadata, so
++        // recvfrom still reports the original peer after a shrink.
++        {
++            let mut pending = self.pending_datagrams.lock();
++            while socket.can_recv() {
++                let (payload, meta) = socket.recv().map_err(|_| NetError::WouldBlock)?;
++                pending.push_back((payload.to_vec(), meta));
++            }
++        }
++
++        let mut replacement = smol::Socket::new(
++            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; ring]),
++            smol::PacketBuffer::new(
++                vec![PacketMetadata::EMPTY; 256],
++                vec![0; UDP_TX_BUF_LEN],
++            ),
++        );
++        replacement.bind(endpoint).map_err(|error| match error {
++            smol::BindError::InvalidState => NetError::InvalidInput,
++            smol::BindError::Unaddressable => NetError::ConnectionRefused,
++        })?;
++        replacement.set_hop_limit(hop_limit);
++        replacement.set_multicast_hop_limit(multicast_hop_limit);
++        replacement.set_multicast_loop(multicast_loop);
++        *socket = replacement;
++        drop(sockets);
++
++        request_poll();
++        Ok(())
++    }
++
+     /// Returns the connected peer and cached source address.
+     fn remote_endpoint(&self) -> NetResult<(IpEndpoint, IpAddress)> {
+         let (endpoint, source) = match self.peer_addr.try_lock() {
+@@ -352,7 +501,9 @@ impl Configurable for UdpSocket {
+                 **size = UDP_TX_BUF_LEN;
+             }
+             O::ReceiveBuffer(size) => {
+-                **size = UDP_RX_BUF_LEN;
++                // The receive ring is the payload budget. Report it the way Linux
++                // does: twice the capacity the socket can actually queue.
++                **size = self.with_smol_socket(|socket| socket.payload_recv_capacity()) * 2;
+             }
+             O::Ipv4MulticastInterface(interface) => {
+                 **interface = self.multicast.lock().output;
+@@ -377,6 +528,15 @@ impl Configurable for UdpSocket {
+             return Ok(true);
+         }
+ 
++        // Handled here rather than in `GeneralOptions`, which treats the buffer
++        // size options as no-ops and would swallow this request as if it had
++        // succeeded. TCP and raw sockets never see this branch, so their
++        // behaviour is unchanged.
++        if let O::ReceiveBuffer(size) = option {
++            self.set_receive_buffer(*size)?;
++            return Ok(true);
++        }
++
+         if self.general.set_option_inner(option)? {
+             return Ok(true);
+         }
+@@ -648,21 +808,32 @@ impl SocketOps for UdpSocket {
+ 
+     /// Receives one datagram while honoring peer filters and recv flags.
+     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
+-        enum ExpectedRemote<'a> {
+-            Any(&'a mut SocketAddrEx),
+-            AnyDiscard,
+-            Expecting(IpEndpoint),
+-        }
+-        let mut expected_remote = match options.from.as_deref_mut() {
+-            Some(addr) => ExpectedRemote::Any(addr),
+-            None => match self.remote_endpoint() {
++        let mut expected_remote = if options.from.is_some() {
++            ExpectedRemote::Any
++        } else {
++            match self.remote_endpoint() {
+                 Ok((endpoint, _)) => ExpectedRemote::Expecting(endpoint),
+                 Err(_) => ExpectedRemote::AnyDiscard,
+-            },
++            }
+         };
+ 
+         request_poll();
+         self.with_smol_socket(|socket| {
++            // Datagrams carried over by a SO_RCVBUF shrink are older than anything
++            // the current ring holds, so they are served first. PEEK keeps the head
++            // queued, which is the only case that has to copy the payload.
++            let carried = {
++                let mut pending = self.pending_datagrams.lock();
++                if options.flags.contains(RecvFlags::PEEK) {
++                    pending.front().map(|(src, meta)| (src.clone(), *meta))
++                } else {
++                    pending.pop_front()
++                }
++            };
++            if let Some((src, meta)) = carried {
++                return self.deliver_datagram(&src, &meta, &mut dst, options, &mut expected_remote);
++            }
++
+             if !socket.can_recv() {
+                 // Linux dequeues datagrams before considering SHUT_RD. Its
+                 // empty-queue EOF path is reached only by blocking receives;
+@@ -686,60 +857,7 @@ impl SocketOps for UdpSocket {
+                 };
+                 match result {
+                     Ok((src, meta)) => {
+-                        match &mut expected_remote {
+-                            ExpectedRemote::Any(remote_addr) => {
+-                                **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
+-                            }
+-                            ExpectedRemote::AnyDiscard => {
+-                                // recv() with no addr buffer and no peer — accept from any
+-                            }
+-                            ExpectedRemote::Expecting(expected) => {
+-                                if (!expected.addr.is_unspecified()
+-                                    && expected.addr != meta.endpoint.addr)
+-                                    || (expected.port != 0 && expected.port != meta.endpoint.port)
+-                                {
+-                                    return Err(NetError::WouldBlock);
+-                                }
+-                            }
+-                        }
+-                        if let Some(no_source) = options.no_source.as_deref_mut() {
+-                            *no_source = false;
+-                        }
+-
+-                        let read = dst.write(src)?;
+-                        if read < src.len() {
+-                            warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+-                            if let Some(ref mut truncated) = options.truncated {
+-                                **truncated = true;
+-                            }
+-                        }
+-
+-                        if let Some(cmsg) = options.cmsg.as_deref_mut()
+-                            && let Some(traffic_class) = received_traffic_class(meta.meta)
+-                        {
+-                            match traffic_class {
+-                                ReceivedTrafficClass::Ipv4(tos)
+-                                    if self.general.recv_traffic_class() =>
+-                                {
+-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+-                                }
+-                                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
+-                                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
+-                                }
+-                                ReceivedTrafficClass::Ipv6(tclass)
+-                                    if self.general.recv_traffic_class() =>
+-                                {
+-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
+-                                }
+-                                _ => {}
+-                            }
+-                        }
+-
+-                        Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
+-                            src.len()
+-                        } else {
+-                            read
+-                        })
++                        self.deliver_datagram(src, &meta, &mut dst, options, &mut expected_remote)
+                     }
+                     Err(smol::RecvError::Exhausted) => Err(NetError::WouldBlock),
+                     Err(smol::RecvError::Truncated) => {
+@@ -812,7 +930,13 @@ impl Pollable for UdpSocket {
+         let shutdown = self.shutdown_state.load(Ordering::Acquire);
+         let mut events = IoEvents::empty();
+         self.with_smol_socket(|socket| {
+-            events.set(IoEvents::IN, socket.can_recv() || shutdown & RCV_SHUTDOWN != 0);
++            // Datagrams carried over by a shrink keep the socket readable even when
++            // the ring itself is empty.
++            let has_pending = !self.pending_datagrams.lock().is_empty();
++            events.set(
++                IoEvents::IN,
++                has_pending || socket.can_recv() || shutdown & RCV_SHUTDOWN != 0,
++            );
+             events.set(IoEvents::OUT, socket.can_send() || shutdown & SEND_SHUTDOWN != 0);
+         });
+         events.set(IoEvents::RDHUP, shutdown & RCV_SHUTDOWN != 0);
+@@ -899,3 +1023,270 @@ fn max_payload_len(remote: IpAddress) -> usize {
+     };
+     protocol_limit.min(UDP_TX_BUF_LEN)
+ }
++
++// ---------------------------------------------------------------------------
++// SO_RCVBUF regression tests (host-test only)
++// ---------------------------------------------------------------------------
++//
++// Same segment layout, printing style and checks as the Linux baseline
++// (`linux_udp_baseline.c`), so the two result tables line up line by line.
++// Segment mapping to the acceptance table:
++//   seg1 -> two tiers read back independently
++//   seg2 -> one batch of numbered datagrams, read only after sending finishes
++//   seg3 -> queue is over the small tier when shrinking 128 KiB -> 8 KiB
++//   seg4 -> request above/below the clamp bounds
++//
++// Accounting convention under test (matches Linux):
++//   clamped  = min(req, UDP_RCVBUF_MAX)
++//   readback = max(2 * clamped, UDP_RCVBUF_MIN)   // getsockopt
++//   ring     = clamped                            // payload bytes actually queued
++#[cfg(all(test, feature = "host-test"))]
++mod rcvbuf_tests {
++    use std::{println, sync::Mutex as StdMutex};
++
++    use super::*;
++
++    const KIB: usize = 1024;
++    const PKT_SIZE: usize = 1024;
++    const BATCH: usize = 100;
++
++    /// SERVICE/NET_CONTROL/SOCKET_SET are process-wide singletons: keep the
++    /// segments serial even when the harness runs tests in parallel.
++    static SEGMENT_LOCK: StdMutex<()> = StdMutex::new(());
++
++    fn enter() -> std::sync::MutexGuard<'static, ()> {
++        let guard = SEGMENT_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
++        crate::init_host_loopback_for_test();
++        guard
++    }
++
++    fn bind_loopback_udp() -> (UdpSocket, SocketAddrEx) {
++        let sock = UdpSocket::new();
++        sock.bind(SocketAddrEx::Ip(SocketAddr::new(
++            IpAddr::V4(Ipv4Addr::LOCALHOST),
++            0,
++        )))
++        .unwrap();
++        let addr = sock.local_addr().unwrap();
++        (sock, addr)
++    }
++
++    fn get_rcvbuf(sock: &UdpSocket) -> usize {
++        let mut got = 0usize;
++        sock.get_option(GetSocketOption::ReceiveBuffer(&mut got))
++            .unwrap();
++        got
++    }
++
++    fn set_rcvbuf(sock: &UdpSocket, req: usize) -> usize {
++        sock.set_option(SetSocketOption::ReceiveBuffer(&req))
++            .unwrap();
++        get_rcvbuf(sock)
++    }
++
++    /// Sends `count` numbered 1 KiB datagrams. Each send is followed by a poll
++    /// pass: the host test plays the protocol executor, so without it the TX
++    /// ring would fill and `try_send` would report WouldBlock.
++    fn send_batch(sender: &UdpSocket, dst: &SocketAddrEx, count: usize) -> usize {
++        let mut sent = 0;
++        for seq in 0..count {
++            let mut pkt = [(seq & 0xFF) as u8; PKT_SIZE];
++            pkt[..4].copy_from_slice(&(seq as u32).to_be_bytes());
++            let mut opts = SendOptions {
++                to: Some(dst.clone()),
++                ..Default::default()
++            };
++            let mut queued = false;
++            for _ in 0..4 {
++                match sender.try_send(&pkt[..], &mut opts) {
++                    Ok(_) => {
++                        queued = true;
++                        break;
++                    }
++                    Err(NetError::WouldBlock) => crate::poll_host_loopback_for_test(),
++                    Err(err) => panic!("send seq {seq} failed: {err:?}"),
++                }
++            }
++            assert!(queued, "send seq {seq} still blocked after draining TX");
++            crate::poll_host_loopback_for_test();
++            sent += 1;
++        }
++        sent
++    }
++
++    struct Drained {
++        pkts: usize,
++        bytes: usize,
++        first: Option<u32>,
++        last: Option<u32>,
++        ordered: bool,
++        content_ok: bool,
++    }
++
++    fn drain_and_print(sock: &UdpSocket, tag: &str) -> Drained {
++        let mut buf = [0u8; PKT_SIZE];
++        let mut d = Drained {
++            pkts: 0,
++            bytes: 0,
++            first: None,
++            last: None,
++            ordered: true,
++            content_ok: true,
++        };
++        loop {
++            let mut opts = RecvOptions::default();
++            match sock.try_recv(&mut buf[..], &mut opts) {
++                Ok(n) => {
++                    let seq = u32::from_be_bytes(buf[..4].try_into().unwrap());
++                    if d.first.is_none() {
++                        d.first = Some(seq);
++                    }
++                    if let Some(prev) = d.last
++                        && seq <= prev
++                    {
++                        d.ordered = false;
++                    }
++                    d.last = Some(seq);
++                    if n != PKT_SIZE || buf[4..n].iter().any(|&b| b != (seq & 0xFF) as u8) {
++                        d.content_ok = false;
++                    }
++                    d.pkts += 1;
++                    d.bytes += n;
++                }
++                Err(NetError::WouldBlock) => break,
++                Err(err) => panic!("{tag}: recv failed: {err:?}"),
++            }
++        }
++        println!(
++            "  {tag}: 实收 {:3} 包 ({:6} B) | 序号 {:?}..{:?} | 递增 {} | 原内容 {}",
++            d.pkts,
++            d.bytes,
++            d.first,
++            d.last,
++            if d.ordered { "YES" } else { "NO" },
++            if d.content_ok { "YES" } else { "NO" },
++        );
++        d
++    }
++
++    #[test]
++    fn seg1_two_tiers_read_back_and_stay_independent() {
++        let _serial = enter();
++        println!("\n=== 段1 两档读回 + 每套接字独立 ===");
++
++        let (a, _) = bind_loopback_udp();
++        let (b, _) = bind_loopback_udp();
++
++        let got_a = set_rcvbuf(&a, 8 * KIB);
++        let got_b = set_rcvbuf(&b, 128 * KIB);
++        println!("  A 申请 {:6} B -> 读回 {:6} B (×{:.2})", 8 * KIB, got_a, got_a as f64 / (8 * KIB) as f64);
++        println!("  B 申请 {:6} B -> 读回 {:6} B (×{:.2})", 128 * KIB, got_b, got_b as f64 / (128 * KIB) as f64);
++        let reread_a = get_rcvbuf(&a);
++        println!("  设完 B 之后复读 A = {reread_a} B");
++        let touched = set_rcvbuf(&a, 64 * KIB);
++        println!("  改动 A(申请 {:5} B) -> 读回 {:6} B", 64 * KIB, touched);
++        let reread_b = get_rcvbuf(&b);
++        println!("  改动 A 之后复读 B = {reread_b} B");
++        let restored = set_rcvbuf(&a, 8 * KIB);
++        println!("  复原 A 申请 {:5} B -> 读回 {:6} B", 8 * KIB, restored);
++
++        assert_eq!(got_a, 16 * KIB, "8 KiB 请求应读回 16384");
++        assert_eq!(got_b, 256 * KIB, "128 KiB 请求应读回 262144");
++        assert_eq!(reread_a, 16 * KIB, "设置 B 不能影响 A");
++        assert_eq!(touched, 128 * KIB, "64 KiB 请求应读回 131072");
++        assert_eq!(reread_b, 256 * KIB, "改动 A 不能影响 B");
++        assert_eq!(restored, 16 * KIB, "A 复原后应读回 16384");
++    }
++
++    #[test]
++    fn seg2_batch_is_read_after_sending_finishes() {
++        let _serial = enter();
++        println!("\n=== 段2 同一批报文，两个接收端都在发送结束后才读 ===");
++
++        let (a, addr_a) = bind_loopback_udp();
++        let (b, addr_b) = bind_loopback_udp();
++        let (sender, _) = bind_loopback_udp();
++
++        let got_a = set_rcvbuf(&a, 8 * KIB);
++        let got_b = set_rcvbuf(&b, 128 * KIB);
++        println!("  A 申请 {:6} B -> 读回 {:6} B | B 申请 {:6} B -> 读回 {:6} B",
++            8 * KIB, got_a, 128 * KIB, got_b);
++
++        let sent_a = send_batch(&sender, &addr_a, BATCH);
++        let sent_b = send_batch(&sender, &addr_b, BATCH);
++        println!("  发往 A: {sent_a} 条 | 发往 B: {sent_b} 条");
++
++        let da = drain_and_print(&a, "A(8 KiB 档)  ");
++        let db = drain_and_print(&b, "B(128 KiB 档)");
++
++        assert_eq!(sent_a, BATCH);
++        assert_eq!(sent_b, BATCH);
++        assert!(da.ordered && da.content_ok, "A: 报文必须原序原内容");
++        assert!(db.ordered && db.content_ok, "B: 报文必须原序原内容");
++        assert!(
++            db.bytes > 64 * KIB,
++            "128 KiB 档一次排队的净荷必须超过 64 KiB，实际 {} B",
++            db.bytes
++        );
++        assert!(
++            db.pkts > da.pkts,
++            "大档应容纳更多报文：A={} B={}",
++            da.pkts,
++            db.pkts
++        );
++        assert_eq!(da.pkts, 8, "8 KiB 档（ring 8192）应排下 8 条 1 KiB 报文");
++        assert_eq!(db.pkts, BATCH, "128 KiB 档应排下全部报文");
++    }
++
++    #[test]
++    fn seg3_shrink_keeps_queued_datagrams_and_new_limit_applies() {
++        let _serial = enter();
++        println!("\n=== 段3 大档灌满后 128 KiB -> 8 KiB 缩容 ===");
++
++        let (c, addr_c) = bind_loopback_udp();
++        let (sender, _) = bind_loopback_udp();
++
++        let big = set_rcvbuf(&c, 128 * KIB);
++        println!("  C 申请 {:6} B -> 读回 {:6} B", 128 * KIB, big);
++
++        let sent1 = send_batch(&sender, &addr_c, BATCH);
++        println!("  灌入 C: {sent1} 条（读之前）");
++
++        let small = set_rcvbuf(&c, 8 * KIB);
++        println!("  缩容后读回 = {small} B");
++        let old = drain_and_print(&c, "缩容后读老报文");
++
++        let sent2 = send_batch(&sender, &addr_c, BATCH);
++        println!("  读空后重发: {sent2} 条");
++        let new = drain_and_print(&c, "重发后       ");
++
++        assert_eq!(big, 256 * KIB);
++        assert_eq!(small, 16 * KIB, "缩容后读回应为 16384");
++        assert_eq!(sent1, BATCH);
++        assert_eq!(sent2, BATCH);
++        assert_eq!(old.pkts, BATCH, "缩容不能丢弃已排队的报文");
++        assert!(old.ordered && old.content_ok, "老报文必须原序原内容读出");
++        assert_eq!(new.pkts, 8, "读空后重发，小档容量必须生效");
++        assert!(new.ordered && new.content_ok, "重发报文必须原序原内容读完");
++    }
++
++    #[test]
++    fn seg4_request_is_clamped_by_cap_and_floor() {
++        let _serial = enter();
++        println!("\n=== 段4 请求值撞上限 / 撞下限 ===");
++
++        let (s, _) = bind_loopback_udp();
++        let capped = set_rcvbuf(&s, 1024 * KIB);
++        let floored = set_rcvbuf(&s, 1);
++        println!(
++            "  申请 {:7} B -> 读回 {:7} B (2 × rmem_max) | 申请 {:7} B -> 读回 {:7} B (下限)",
++            1024 * KIB,
++            capped,
++            1,
++            floored
++        );
++
++        assert_eq!(capped, 2 * 212_992, "1 MiB 请求应被截断到 2 × 212992");
++        assert_eq!(floored, 2_304, "1 B 请求应被抬到下限 2304");
++    }
++}
