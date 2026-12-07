@@ -22,8 +22,17 @@ pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_TX_BUF_LEN: usize = 64 * 1024;
 pub const LISTEN_QUEUE_SIZE: usize = 512;
-
 pub const SOCKET_BUFFER_SIZE: usize = 64;
+
+/// Upper bound of `SO_RCVBUF`, matching Linux's default `net.core.rmem_max`.
+pub const UDP_RCVBUF_MAX: usize = 212_992;
+
+/// Lower bound of the UDP receive ring, in payload bytes.
+///
+/// `SO_RCVBUF` is reported as twice the ring capacity, so a ring of 1152 is what
+/// makes the smallest request read back as Linux's 2304 floor
+/// (`SOCK_MIN_RCVBUF = 2048 + sizeof(struct sk_buff)`).
+pub const UDP_RCVBUF_MIN_RING: usize = 1_152;
 
 /// Number of outbound packets that can be queued while waiting for ARP
 /// resolution of the next hop.
